@@ -15,7 +15,12 @@ create extension if not exists pgcrypto with schema extensions;   -- sha256 for 
 -- ---------------------------------------------------------------------
 -- 0. Clean up the EMQX version (no-op on a fresh project)
 -- ---------------------------------------------------------------------
-drop trigger  if exists write_requests_send on public.write_requests;
+do $$
+begin
+  if to_regclass('public.write_requests') is not null then
+    drop trigger if exists write_requests_send on public.write_requests;
+  end if;
+end $$;
 drop function if exists public.hmi_send_write_request();
 drop view     if exists public.write_status;
 
