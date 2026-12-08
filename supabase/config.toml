@@ -1,0 +1,5 @@
+# Only needed if you deploy with the Supabase CLI:
+#   supabase functions deploy device-sync --project-ref laqlvqncpqfhxghlqgnu
+# The ESP32 authenticates with its own token, so JWT verification is off.
+[functions.device-sync]
+verify_jwt = false

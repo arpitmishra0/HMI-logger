@@ -1,8 +1,8 @@
 /*
-  ESP32_Modbus_RTU_MQTT.ino
+  ESP32_Modbus_RTU_MQTT.ino  (HMI logger: Modbus RTU slave + Supabase sync; no MQTT any more)
   -------------------------------------------------------------------------
   ESP32-WROOM-32 port of the Nios II Modbus RTU slave (PFPLMPRO mdbus/hello_world.c)
-  + Wi-Fi captive portal + MQTT/TLS to EMQX Cloud (data is logged to Supabase by EMQX).
+  + Wi-Fi captive portal + HTTPS sync with Supabase (logging + remote read/write).
 
   WHAT IS KEPT FROM THE NIOS CODE (same register map, same behaviour)
     - Modbus RTU slave, ID 1, 19200 baud, 8N1, RS-485 half duplex (DE/RE pin).
@@ -36,32 +36,32 @@
       MAX_FREQ_CNT, FREQ_ACTUAL_VALUE, OF_REF_CNT.
     (e.g. write IDC_MEAN_FB_CNT and IDC_ACTUAL_VALUE follows.)
 
-  MQTT / EMQX CLOUD / SUPABASE  (server reads AND writes)
-    The ESP32 talks only to EMQX Cloud Serverless (TLS 8883). EMQX rules forward the
-    /live, /registers, /ack and /status messages to Supabase (table "telemetry").
-    Writes: insert a row into Supabase table "write_requests"; Supabase calls the EMQX
-    publish API, which delivers it to <TOPIC_BASE>/<deviceId>/write. See README.md.
-      OUT <TOPIC_BASE>/<deviceId>/live       JSON summary, every 5 s
-      OUT <TOPIC_BASE>/<deviceId>/registers  all 224 regs + bit image, every 30 s,
-                                             and within 1 s after the HMI writes something
-      OUT <TOPIC_BASE>/<deviceId>/status     "online" / "offline" (retained, LWT)
-      OUT <TOPIC_BASE>/<deviceId>/ack        reply to every /write message
-      IN  <TOPIC_BASE>/<deviceId>/write      read / write registers and coils (JSON):
+  CLOUD: DIRECT TO SUPABASE (server reads AND writes, no broker)
+    Every SYNC_PERIOD_MS the ESP32 makes one HTTPS POST to the Supabase Edge Function
+    "device-sync" (supabase/functions/device-sync). That one call:
+      - sends the live readings (stored in devices.last_live every time, and logged to
+        table telemetry every LIVE_LOG_PERIOD_MS),
+      - sends the full register dump every REGS_LOG_PERIOD_MS and soon after the HMI writes,
+      - sends the answers (acks) to earlier server requests,
+      - receives pending rows of table write_requests and executes them.
+    After a server request arrives the ESP32 syncs every FAST_SYNC_MS for a while, so a
+    working session feels quick; otherwise a new request waits up to SYNC_PERIOD_MS.
+
+    Server requests (insert into write_requests (device, request) values (...)):
             {"reg":96,"value":2000}                  write one holding register
             {"reg":96,"values":[2000,1000,800]}      write consecutive registers (max 123)
             {"coil":77,"value":1}                    write one coil (1/0)
             {"coil":0,"values":[1,0,1,1]}            write consecutive coils (max 256)
-            {"reg":120,"count":10}                   read registers  -> answer on /ack
-            {"coil":48,"count":16}                   read coils      -> answer on /ack
+            {"reg":120,"count":10}                   read registers  -> values in the ack
+            {"coil":48,"count":16}                   read coils      -> values in the ack
             {"reg":223,"value":22222}                save to flash (same as from the HMI)
-            optional "id":<number> is echoed in the ack so the server can match replies
-      IN  <TOPIC_BASE>/<deviceId>/cmd        status | publish | restart | resetwifi
-    Remote writes go straight into the registers the HMI sees. Protect the broker with
-    a strong password and per-user topic ACLs, and turn MQTT_TLS_INSECURE off.
+            {"cmd":"publish"|"restart"|"resetwifi"}  log registers now / reconnect Wi-Fi /
+                                                     forget Wi-Fi and open the setup portal
+    Remote writes go straight into the registers the HMI sees. Keep DEVICE_TOKEN secret.
 
   Board / libraries
     - ESP32 Arduino core 3.x (tested to compile with 3.3.8), board "ESP32 Dev Module".
-    - ArduinoMqttClient (Arduino).
+    - No extra libraries (WiFi, HTTPClient, WebServer, DNSServer, Preferences are in the core).
 
   Wiring: TI ISO1450DW isolated half-duplex RS-485 transceiver (pins in USER CONFIG)
     ESP32 side (VCC1 = ESP32 3.3 V, GND1 = ESP32 GND):
@@ -77,10 +77,11 @@
     the ISO1450 datasheet for the DW (SOIC-16 wide) package. If HMI shows no reply, swap A/B.
 
   SECURITY
-    - Change AP_PASSWORD and the MQTT credentials before deployment.
-    - MQTT_TLS_INSECURE = true encrypts but does NOT verify the broker certificate.
-      For production set it to false and paste the CA certificate downloaded from the
-      EMQX deployment Overview page into MQTT_ROOT_CA.
+    - Change AP_PASSWORD and DEVICE_TOKEN before deployment (token = long random string,
+      registered in Supabase with register_device()).
+    - CLOUD_TLS_INSECURE = true encrypts but does NOT verify Supabase's certificate.
+      For production set it to false and paste the root CA of *.supabase.co into CLOUD_ROOT_CA
+      (browser -> padlock -> certificate -> top of the chain -> export as Base-64 PEM).
 */
 
 #include <WiFi.h>
@@ -88,7 +89,7 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
-#include <ArduinoMqttClient.h>
+#include <HTTPClient.h>
 #include "driver/gpio.h"
 
 // =====================================================================
@@ -107,26 +108,26 @@ const uint32_t MB_PARTIAL_TIMEOUT_MS = 50;  // drop an incomplete frame after th
 const uint32_t PROCESS_REFRESH_MS = 500;    // re-run formulae when the HMI is silent
 const bool     USE_NIOS_FORMULAE = true;    // false = pure register bank, nothing is recalculated
 
-// ---------------- EMQX Cloud Serverless broker ----------------
-// Host: EMQX console -> deployment -> Overview -> "MQTT over TLS/SSL" address.
-// User/password: EMQX console -> Access Control -> Authentication (add a user for the ESP32).
-const char MQTT_HOST[]  = "xxxxxxxx.ala.ap-southeast-1.emqxsl.com"; // <-- your EMQX address
-const int  MQTT_PORT    = 8883;                                  // MQTT over TLS
-const char MQTT_USER[]  = "esp32-furnace";                       // <-- broker username
-const char MQTT_PASS[]  = "CHANGE_ME";                           // <-- broker password
-const char TOPIC_BASE[] = "pioneer/furnace";
+// ---------------- Supabase cloud sync ----------------
+const char SYNC_URL[]     = "https://laqlvqncpqfhxghlqgnu.supabase.co/functions/v1/device-sync";
+const char DEVICE_TOKEN[] = "CHANGE_ME_to_a_long_random_secret";  // same value in register_device()
 
-const bool MQTT_TLS_INSECURE = true;  // true = no certificate check (testing only)
-const char MQTT_ROOT_CA[] = R"PEM(
+const bool CLOUD_TLS_INSECURE = true;  // true = no certificate check (testing only)
+const char CLOUD_ROOT_CA[] = R"PEM(
 -----BEGIN CERTIFICATE-----
-paste the EMQX CA certificate here and set MQTT_TLS_INSECURE = false
+paste the root CA of supabase.co here and set CLOUD_TLS_INSECURE = false
 -----END CERTIFICATE-----
 )PEM";
 
-const unsigned long LIVE_PERIOD_MS = 5000;
-const unsigned long DUMP_PERIOD_MS = 30000;
-const unsigned long HMI_CHANGE_MIN_MS = 1000;   // min gap between "HMI wrote" dumps
-const bool ALLOW_REMOTE_WRITE = true;           // false = server can only read
+// Free plan: 500k Edge Function calls / month. 8 s ~= 330k calls / month for one ESP32.
+const unsigned long SYNC_PERIOD_MS      = 8000;    // normal check-in interval (= max write delay)
+const unsigned long FAST_SYNC_MS        = 1000;    // interval while the server is sending requests
+const unsigned long FAST_SYNC_WINDOW_MS = 60000;   // stay fast this long after the last request
+const unsigned long LIVE_LOG_PERIOD_MS  = 30000;   // live row into table telemetry
+const unsigned long REGS_LOG_PERIOD_MS  = 300000;  // full register dump into telemetry
+const unsigned long HMI_CHANGE_MIN_MS   = 5000;    // min gap between "HMI wrote" dumps
+const unsigned long SYNC_TIMEOUT_MS     = 8000;
+const bool ALLOW_REMOTE_WRITE = true;              // false = server can only read
 
 // ---------------- Captive portal ----------------
 const char AP_SSID[]     = "ESP32-HMI-Setup";
@@ -221,7 +222,7 @@ uint16_t furparba[REG_COUNT];      // holding registers
 uint8_t  furparbba[BIT_BYTES];     // coil / status bit image
 
 SemaphoreHandle_t dataMutex = nullptr;   // guards furparba / furparbba
-SemaphoreHandle_t saveMutex = nullptr;   // one flash save at a time (Modbus task or MQTT)
+SemaphoreHandle_t saveMutex = nullptr;   // one flash save at a time (Modbus task or cloud request)
 volatile bool hmiWroteFlag = false;     // set by Modbus task after FC05/06/15/16
 
 struct ModbusStats {   // written only by the Modbus task, read by loop()
@@ -621,7 +622,7 @@ void modbusTask(void *) {
         rxLen = 0;
       }
     }
-    // Extra vs Nios: keep calculated values fresh for MQTT even when no HMI is polling.
+    // Extra vs Nios: keep calculated values fresh for the cloud even when no HMI is polling.
     if (rxLen == 0 && millis() - lastRefreshMs >= PROCESS_REFRESH_MS) {
       lastRefreshMs = millis();
       xSemaphoreTake(dataMutex, portMAX_DELAY);
@@ -660,22 +661,22 @@ void startModbus() {
 WebServer server(80);
 DNSServer dnsServer;
 Preferences wifiPrefs;
-WiFiClientSecure secureClient;
-MqttClient mqttClient(secureClient);
+WiFiClientSecure cloudClient;
+HTTPClient http;
 
 String savedSsid, savedPassword;
-String deviceId, topicLive, topicRegs, topicStatus, topicCmd, topicWrite, topicAck;
+String deviceId;
 bool portalActive = false;
 bool webServerStarted = false;
 bool restartRequested = false;
-bool forcePublishRequested = false;
+bool forceRegsLog = true;          // first sync sends a register dump
+bool bootEventPending = true;
 unsigned long restartAtMs = 0;
-unsigned long lastLiveMs = 0, lastDumpMs = 0;
-unsigned long lastMqttAttemptMs = 0, lastWiFiAttemptMs = 0;
-unsigned long publishSeq = 0;
+unsigned long lastSyncMs = 0, lastLiveLogMs = 0, lastRegsLogMs = 0, fastSyncUntilMs = 0;
+unsigned long lastWiFiAttemptMs = 0, lastSyncOkMs = 0, syncSeq = 0;
+int lastSyncHttpCode = 0;
 
 void startStatusServer();
-bool connectMQTT();
 void requestWiFiReset();
 
 String htmlHeader(const String &title) {
@@ -714,7 +715,8 @@ void handleRoot() {
     addRow(page, F("Device ID"), deviceId);
     addRow(page, F("Wi-Fi"), WiFi.status() == WL_CONNECTED ? String("Connected (") + WiFi.SSID() + ")" : String("Disconnected"));
     addRow(page, F("IP address"), WiFi.localIP().toString());
-    addRow(page, F("MQTT/TLS"), mqttClient.connected() ? String("Connected") : String("Disconnected"));
+    addRow(page, F("Cloud sync"), lastSyncOkMs ? String((millis() - lastSyncOkMs) / 1000) + " s ago" : String("not yet"));
+    addRow(page, F("Last sync HTTP code"), String(lastSyncHttpCode));
     addRow(page, F("Modbus frames OK"), String(mbStats.frames));
     addRow(page, F("Modbus CRC errors"), String(mbStats.crcErrors));
     addRow(page, F("Modbus exceptions"), String(mbStats.exceptions));
@@ -865,22 +867,8 @@ void requestWiFiReset() {
 }
 
 // =====================================================================
-//                               MQTT
+//                         CLOUD SYNC (Supabase)
 // =====================================================================
-bool publishText(const String &topic, const String &payload, bool retain = false) {
-  if (!mqttClient.connected()) return false;
-  // Known size -> payload is streamed, so large JSON is not limited by the TX buffer.
-  mqttClient.beginMessage(topic, payload.length(), retain, 0);
-  mqttClient.print(payload);
-  if (mqttClient.endMessage() != 1) {
-    Serial.print("Publish failed: "); Serial.println(topic);
-    return false;
-  }
-  return true;
-}
-
-void publishStatus(const char *msg) { publishText(topicStatus, String(msg), true); }
-
 // Copy registers under the mutex so the JSON is a consistent snapshot.
 void snapshot(uint16_t *regs, uint8_t *bits) {
   xSemaphoreTake(dataMutex, portMAX_DELAY);
@@ -897,16 +885,14 @@ void addKV(String &s, const char *key, uint32_t value) {
   s += '"'; s += key; s += "\":"; s += value; s += ',';
 }
 
-void publishLive() {
+void buildLive(String &s) {
   static uint16_t r[REG_COUNT];
   static uint8_t b[BIT_BYTES];
   snapshot(r, b);
 
-  String s;
-  s.reserve(900);
+  s.reserve(s.length() + 900);
   s += '{';
-  s += "\"device\":\""; s += deviceId; s += "\",";
-  addKV(s, "seq", ++publishSeq);
+  addKV(s, "seq", ++syncSeq);
   addKV(s, "uptime_s", millis() / 1000);
   addKV(s, "mb_frames", mbStats.frames);
   addKV(s, "mb_crc_err", mbStats.crcErrors);
@@ -936,30 +922,24 @@ void publishLive() {
   s += "],\"status\":[";
   for (uint8_t k = 0; k < 9; k++) { if (k) s += ','; s += bitWord(b, 6 + 2 * k); }
   s += "]}";
-
-  if (publishText(topicLive, s)) {
-    Serial.printf("Published live #%lu (%u bytes)\n", publishSeq, s.length());
-  }
 }
 
-void publishRegisterDump() {
+void buildRegisterDump(String &s) {
   static uint16_t r[REG_COUNT];
   static uint8_t b[BIT_BYTES];
   snapshot(r, b);
 
-  String s;
-  s.reserve(1600);
-  s += "{\"device\":\""; s += deviceId; s += "\",\"uptime_s\":"; s += millis() / 1000;
+  s.reserve(s.length() + 1600);
+  s += "{\"uptime_s\":"; s += millis() / 1000;
   s += ",\"regs\":[";
   for (uint16_t i = 0; i < REG_COUNT; i++) { if (i) s += ','; s += r[i]; }
   s += "],\"coils_hex\":\"";
   char hx[3];
   for (uint16_t i = 0; i < BIT_BYTES; i++) { snprintf(hx, sizeof(hx), "%02X", b[i]); s += hx; }
   s += "\"}";
-  publishText(topicRegs, s);
 }
 
-// ---------------- server read / write over MQTT ----------------
+// ---------------- server requests (from table write_requests) ----------------
 // Tiny parser for the flat JSON this sketch accepts (no extra library needed).
 // Finds "key" and returns the index just after its ':' (or -1).
 int jsonKeyPos(const String &s, const char *key) {
@@ -1010,6 +990,19 @@ int jsonGetArray(const String &s, const char *key, long *out, int maxCount) {
   }
 }
 
+// Answers waiting to go out with the next sync.
+const int ACK_QUEUE_SIZE = 16;
+String ackQueue[ACK_QUEUE_SIZE];
+int ackCount = 0;
+
+void queueAck(const String &a) {
+  if (ackCount == ACK_QUEUE_SIZE) {               // full: drop the oldest
+    for (int i = 1; i < ACK_QUEUE_SIZE; i++) ackQueue[i - 1] = ackQueue[i];
+    ackCount--;
+  }
+  ackQueue[ackCount++] = a;
+}
+
 void publishAck(bool ok, long id, bool hasId, const String &body) {
   String a;
   a.reserve(body.length() + 64);
@@ -1017,13 +1010,42 @@ void publishAck(bool ok, long id, bool hasId, const String &body) {
   if (hasId) { a += ",\"id\":"; a += id; }
   if (body.length()) { a += ','; a += body; }
   a += '}';
-  publishText(topicAck, a);
+  queueAck(a);
+}
+
+// Reads "key":"text" (no escapes needed for our commands).
+bool jsonGetString(const String &s, const char *key, String &out) {
+  int p = jsonKeyPos(s, key);
+  if (p < 0 || s[p] != '"') return false;
+  int e = s.indexOf('"', p + 1);
+  if (e < 0) return false;
+  out = s.substring(p + 1, e);
+  return true;
+}
+
+void handleCommand(String cmd, long id, bool hasId) {
+  cmd.toLowerCase();
+  if (cmd == "publish") {
+    forceRegsLog = true;
+  } else if (cmd == "restart") {
+    restartRequested = true;                  // reconnect Wi-Fi (after this ack is sent)
+    restartAtMs = millis() + 3000;
+  } else if (cmd == "resetwifi") {
+    requestWiFiReset();                       // forget Wi-Fi, open the setup portal
+    restartAtMs = millis() + 3000;
+  } else if (cmd != "status") {
+    publishAck(false, id, hasId, "\"error\":\"unknown command\"");
+    return;
+  }
+  publishAck(true, id, hasId, "\"op\":\"cmd\",\"cmd\":\"" + cmd + "\"");
 }
 
 void handleServerRequest(const String &msg) {
   static long vals[256];
   long id = 0, start = 0, count = 0, one = 0;
   bool hasId = jsonGetLong(msg, "id", id);
+  String cmd;
+  if (jsonGetString(msg, "cmd", cmd)) { handleCommand(cmd, id, hasId); return; }
   bool isReg = jsonGetLong(msg, "reg", start);
   bool isCoil = !isReg && jsonGetLong(msg, "coil", start);
   if (!isReg && !isCoil) { publishAck(false, id, hasId, "\"error\":\"need reg or coil\""); return; }
@@ -1092,65 +1114,79 @@ void handleServerRequest(const String &msg) {
   if (saveNow) { body += ",\"saved\":"; body += saved ? "true" : "false"; }
   publishAck(true, id, hasId, body);
   Serial.printf("Server wrote %d %s(s) at %ld%s\n", n, type, start, saveNow ? " + save" : "");
-  forcePublishRequested = true;            // push fresh live + register dump
+  forceRegsLog = true;                     // log the new values with the next sync
 }
 
-void handleCommand(String payload) {
-  payload.toLowerCase();
-  if (payload == "status") {
-    publishStatus("online");
-  } else if (payload == "publish") {
-    forcePublishRequested = true;
-  } else if (payload == "resetwifi") {
-    publishStatus("wifi_reset_requested");
-    requestWiFiReset();
-  } else if (payload == "restart") {
-    publishStatus("restart_requested");
-    restartRequested = true;
-    restartAtMs = millis() + 1500;
-  } else {
-    publishText(topicStatus, "unknown_command");
+// ---------------- one HTTPS call: send data + acks, receive requests ----------------
+// Calls handleServerRequest() for every {...} object inside "writes":[ ... ].
+int processWrites(const String &resp) {
+  int p = jsonKeyPos(resp, "writes");
+  if (p < 0 || resp[p] != '[') return 0;
+  int n = 0;
+  int end = resp.indexOf(']', p);              // request objects contain no nested [] except values
+  for (;;) {
+    int o = resp.indexOf('{', p);
+    if (o < 0) break;
+    int c = resp.indexOf('}', o);              // request objects are flat
+    if (c < 0) break;
+    String obj = resp.substring(o, c + 1);
+    Serial.print("Server request: "); Serial.println(obj);
+    handleServerRequest(obj);
+    n++;
+    p = c + 1;
+    end = resp.indexOf(']', p);
+    int next = resp.indexOf('{', p);
+    if (next < 0 || (end >= 0 && end < next)) break;
   }
+  return n;
 }
 
-void onMqttMessage(int messageSize) {
-  String incomingTopic = mqttClient.messageTopic();
-  String payload;
-  payload.reserve(messageSize > 0 && messageSize < 2048 ? messageSize : 2048);
-  while (mqttClient.available()) {
-    char c = (char)mqttClient.read();
-    if (payload.length() < 2048) payload += c;
+bool cloudSync() {
+  bool logLive = forceRegsLog || millis() - lastLiveLogMs >= LIVE_LOG_PERIOD_MS || lastLiveLogMs == 0;
+  bool hmiChanged = hmiWroteFlag && millis() - lastRegsLogMs >= HMI_CHANGE_MIN_MS;
+  bool sendRegs = forceRegsLog || hmiChanged || millis() - lastRegsLogMs >= REGS_LOG_PERIOD_MS;
+  int acksSent = ackCount;
+
+  String body;
+  body.reserve(3000);
+  body += "{\"device\":\""; body += deviceId; body += '"';
+  if (bootEventPending) body += ",\"event\":\"boot\"";
+  body += ",\"live\":"; buildLive(body);
+  if (logLive) body += ",\"log\":true";
+  if (sendRegs) { body += ",\"registers\":"; buildRegisterDump(body); }
+  if (acksSent) {
+    body += ",\"acks\":[";
+    for (int i = 0; i < acksSent; i++) { if (i) body += ','; body += ackQueue[i]; }
+    body += ']';
   }
-  payload.trim();
-  Serial.print("MQTT in "); Serial.print(incomingTopic);
-  Serial.print(": "); Serial.println(payload);
+  body += '}';
 
-  if (incomingTopic == topicCmd) handleCommand(payload);
-  else if (incomingTopic == topicWrite) handleServerRequest(payload);
-}
+  if (!http.begin(cloudClient, SYNC_URL)) { lastSyncHttpCode = -100; return false; }
+  http.setTimeout(SYNC_TIMEOUT_MS);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("x-device-id", deviceId);
+  http.addHeader("x-device-token", DEVICE_TOKEN);
+  int code = http.POST(body);
+  String resp = (code > 0) ? http.getString() : String();
+  http.end();
+  lastSyncHttpCode = code;
 
-bool connectMQTT() {
-  if (mqttClient.connected()) return true;
-  if (WiFi.status() != WL_CONNECTED) return false;
-
-  mqttClient.setId(deviceId.c_str());
-  mqttClient.setUsernamePassword(MQTT_USER, MQTT_PASS);
-  mqttClient.beginWill(topicStatus, true, 1);   // broker publishes "offline" if we drop
-  mqttClient.print("offline");
-  mqttClient.endWill();
-
-  Serial.printf("Connecting to MQTT broker %s:%d (TLS)...\n", MQTT_HOST, MQTT_PORT);
-  if (mqttClient.connect(MQTT_HOST, MQTT_PORT)) {
-    Serial.println("MQTT/TLS connected.");
-    mqttClient.onMessage(onMqttMessage);
-    if (!mqttClient.subscribe(topicCmd)) Serial.println("WARNING: command topic subscription failed.");
-    if (!mqttClient.subscribe(topicWrite, 1)) Serial.println("WARNING: write topic subscription failed.");
-    publishStatus("online");
-    return true;
+  if (code != 200) {
+    Serial.printf("Cloud sync failed: HTTP %d %s\n", code, code < 0 ? http.errorToString(code).c_str() : resp.c_str());
+    return false;
   }
-  Serial.print("MQTT connection failed. Error code: ");
-  Serial.println(mqttClient.connectError());
-  return false;
+
+  // Delivered: drop the acks we sent, mark what was logged.
+  for (int i = acksSent; i < ackCount; i++) ackQueue[i - acksSent] = ackQueue[i];
+  ackCount -= acksSent;
+  bootEventPending = false;
+  if (logLive) lastLiveLogMs = millis();
+  if (sendRegs) { lastRegsLogMs = millis(); forceRegsLog = false; hmiWroteFlag = false; }
+  lastSyncOkMs = millis();
+
+  int n = processWrites(resp);
+  if (n > 0 || ackCount > 0) fastSyncUntilMs = millis() + FAST_SYNC_WINDOW_MS;
+  return true;
 }
 
 // =====================================================================
@@ -1169,18 +1205,11 @@ void setup() {
   char idBuf[24];
   snprintf(idBuf, sizeof(idBuf), "esp32-hmi-%06lX", (unsigned long)(mac >> 24) & 0xFFFFFFUL);
   deviceId = idBuf;
-  String base = String(TOPIC_BASE) + "/" + deviceId;
-  topicLive   = base + "/live";
-  topicRegs   = base + "/registers";
-  topicStatus = base + "/status";
-  topicCmd    = base + "/cmd";
-  topicWrite  = base + "/write";
-  topicAck    = base + "/ack";
   Serial.print("Device ID: "); Serial.println(deviceId);
 
-  if (MQTT_TLS_INSECURE) secureClient.setInsecure();
-  else secureClient.setCACert(MQTT_ROOT_CA);
-  mqttClient.setKeepAliveInterval(30UL * 1000UL);
+  if (CLOUD_TLS_INSECURE) cloudClient.setInsecure();
+  else cloudClient.setCACert(CLOUD_ROOT_CA);
+  http.setReuse(true);                 // keep the TLS connection open between syncs
 
   configureWebRoutes();
 
@@ -1194,7 +1223,6 @@ void setup() {
     startPortal();
   } else if (connectToSavedWiFi()) {
     startStatusServer();
-    connectMQTT();
   } else {
     Serial.println("Saved credentials failed; opening setup portal.");
     startPortal();
@@ -1207,7 +1235,8 @@ void loop() {
 
   if (restartRequested && (long)(millis() - restartAtMs) >= 0) {
     restartRequested = false;
-    mqttClient.stop();
+    http.end();
+    cloudClient.stop();
     stopPortal();
     stopWebServer();
     if (savedSsid.isEmpty()) {
@@ -1219,7 +1248,6 @@ void loop() {
       delay(250);
       if (connectToSavedWiFi()) {
         startStatusServer();
-        connectMQTT();
       } else {
         startPortal();
       }
@@ -1235,27 +1263,11 @@ void loop() {
     }
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    mqttClient.poll();
-
-    if (!mqttClient.connected() && millis() - lastMqttAttemptMs >= 5000) {
-      lastMqttAttemptMs = millis();
-      connectMQTT();
-    }
-
-    if (mqttClient.connected()) {
-      if (forcePublishRequested || millis() - lastLiveMs >= LIVE_PERIOD_MS) {
-        lastLiveMs = millis();
-        publishLive();
-      }
-      bool hmiChanged = hmiWroteFlag && millis() - lastDumpMs >= HMI_CHANGE_MIN_MS;
-      if (forcePublishRequested || hmiChanged || millis() - lastDumpMs >= DUMP_PERIOD_MS) {
-        hmiWroteFlag = false;
-        lastDumpMs = millis();
-        publishRegisterDump();
-        publishStatus("online");
-      }
-      forcePublishRequested = false;
+  if (WiFi.status() == WL_CONNECTED && !portalActive) {
+    unsigned long period = (long)(fastSyncUntilMs - millis()) > 0 ? FAST_SYNC_MS : SYNC_PERIOD_MS;
+    if (lastSyncMs == 0 || millis() - lastSyncMs >= period) {
+      lastSyncMs = millis();
+      cloudSync();
     }
   }
 
